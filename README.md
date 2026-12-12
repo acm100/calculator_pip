@@ -38,6 +38,19 @@ trader.move_to_break_even(tickets)
 
 Refusals raise `NotAnOpenSignalError`, `InvalidSignalError`, `StopLossRequiredError`, `VolumeTooSmallError` (a Leg would be under the minimum Volume) or `NettingAccountError` (several Take Profits on a netting account).
 
+## Test UI
+
+```sh
+uv run python -m calculator_pip.web
+```
+
+Opens `http://127.0.0.1:8000` (`--port` to change it, `--no-browser` to skip opening, `--signals-path` for another file; the default is `../parse_trading_message/parsed_results.json`). It runs against a simulated broker: nothing reaches MT5, nothing is saved, and every call the module makes to the broker is shown as JSON.
+
+1. Set the Balance, Risk, netting and per-Symbol settings (tick size, tick value per 1.00 lot, Volume limits).
+2. Pick a signal, adjust the bid/ask (prefilled with the signal's entry), then **Plan** (sends nothing) or **Place**.
+3. Placed orders fill at once (market at the ask/bid, pending at their price) and appear under Positions; tick some to update Stop Loss / Take Profit or move them to Break Even.
+4. **Plan all** sizes every `open_signal` in the file, each priced at its own entry.
+
 ## Develop
 
 ```sh
