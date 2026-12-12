@@ -1,5 +1,6 @@
 import json
 import threading
+import urllib.error
 import urllib.request
 
 import pytest
@@ -91,21 +92,100 @@ def test_plan_all_counts_sized_and_refused(app):
     assert data["counts"] == {"sized": 1, "needs Stop Loss": 1, "refused: KeyError": 1}
 
 
-def test_server_serves_the_page_and_the_api(app):
-    server = make_server(app, port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
-    try:
-        page = urllib.request.urlopen(base + "/").read().decode()
-        assert "calculator_pip test UI" in page
+@pytest.fixture
+def server(app):
+    srv = make_server(app, port=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
 
-        request = urllib.request.Request(
-            base + "/api/plan",
-            data=json.dumps(settings(index=1, bid="3660", ask="3660")).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        data = json.loads(urllib.request.urlopen(request).read())
-        assert data["plan"]["total_volume"] == "0.09"
-    finally:
-        server.shutdown()
-        server.server_close()
+
+def call(server, path, body=None, raw=None):
+    """POST to the running server; return (status, parsed JSON)."""
+    data = raw if raw is not None else json.dumps(body or {}).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{server.server_address[1]}{path}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def test_server_serves_the_page_and_the_api(server):
+    page = urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/").read().decode()
+    assert "calculator_pip test UI" in page
+
+    status, data = call(server, "/api/plan", settings(index=1, bid="3660", ask="3660"))
+    assert status == 200
+    assert data["plan"]["total_volume"] == "0.09"
+
+
+def test_unexpected_errors_still_get_a_json_answer(server, tmp_path):
+    status, data = call(server, "/api/signals", {"path": str(tmp_path)})  # a directory
+    assert status >= 400
+    assert data["error"]
+
+
+def test_negative_content_length_is_refused_at_once(server):
+    import http.client
+
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
+    connection.putrequest("POST", "/api/plan")
+    connection.putheader("Content-Length", "-1")
+    connection.endheaders()
+    response = connection.getresponse()  # would time out if the server waited for the body
+    assert response.status == 400
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/plan", settings(index=True, bid="3660", ask="3660")),
+        ("/api/break-even", {"tickets": [True]}),
+    ],
+)
+def test_booleans_are_not_taken_as_numbers(server, path, body):
+    status, data = call(server, path, body)
+    assert status == 400
+    assert data["error"]
+
+
+def test_break_even_reports_every_ticket_even_when_one_is_unknown(app):
+    placed = app.plan(settings(index=1, bid="3660", ask="3660"), place=True)
+    tickets = [p["ticket"] for p in placed["positions"]]
+
+    data = app.break_even({"tickets": [*tickets, 999]})
+
+    assert "error" not in data
+    assert {t: data["outcomes"][str(t)]["accepted"] for t in tickets} == {t: True for t in tickets}
+    assert data["outcomes"]["999"]["accepted"] is False
+    assert "999" in data["outcomes"]["999"]["message"]
+    assert {p["stop_loss"] for p in data["positions"]} == {"3655"}
+
+
+def test_plan_all_refuses_only_the_rows_with_a_bad_symbol_setting(app):
+    bad_eurusd = dict(DEFAULT_SPECS["XAUUSD"], tick_size="0")
+    data = app.plan_all(settings(specs={**DEFAULT_SPECS, "EURUSD": bad_eurusd}))
+
+    statuses = {row["index"]: row["status"] for row in data["rows"]}
+    assert statuses == {1: "sized", 2: "needs Stop Loss", 3: "refused"}
+    assert "tick_size" in data["rows"][2]["reason"]
+
+
+def test_plan_all_flags_a_market_signal_without_entry_as_needing_a_price(tmp_path):
+    path = tmp_path / "parsed_results.json"
+    market = dict(GOLD_BUY, order_type="market", entry_price=None)
+    path.write_text(json.dumps([market]))
+    web = WebApp(path)
+    web.load_signals(None)
+
+    data = web.plan_all(settings())
+
+    assert data["rows"][0]["status"] == "needs a price"
+    assert data["counts"] == {"needs a price": 1}

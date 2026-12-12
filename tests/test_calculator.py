@@ -32,6 +32,8 @@ class FakeGateway:
         self.orders = []
         self.modified = []
         self.open_prices = {}
+        self.failing_tickets = set()
+        self.failing_order_numbers = set()
         self._next = 1000
 
     def get_balance(self):
@@ -47,11 +49,16 @@ class FakeGateway:
         return self.quote
 
     def place_order(self, order):
+        if len(self.orders) + 1 in self.failing_order_numbers:
+            self.orders.append(None)
+            raise ConnectionError("outcome unknown")
         self.orders.append(order)
         self._next += 1
         return OrderOutcome(accepted=True, ticket=self._next)
 
     def modify_position(self, ticket, *, stop_loss=None, take_profit=None):
+        if ticket in self.failing_tickets:
+            raise ConnectionError("worker timed out")
         self.modified.append((ticket, stop_loss, take_profit))
         return OrderOutcome(accepted=True, ticket=ticket)
 
@@ -239,3 +246,34 @@ def test_risk_needs_exactly_one_form():
         Risk()
     with pytest.raises(ValueError):
         Risk(percent=D("1"), amount=D("10"))
+
+
+def test_break_even_carries_on_past_a_ticket_the_broker_fails_on():
+    gw = FakeGateway()
+    gw.open_prices = {7: D("3655.20"), 8: D("3655.40")}  # 9 is unknown to the broker
+    outcomes = Trader(gw).move_to_break_even([7, 9, 8])
+
+    assert gw.modified == [(7, D("3655.20"), None), (8, D("3655.40"), None)]
+    assert outcomes[7].accepted and outcomes[8].accepted
+    assert not outcomes[9].accepted
+    assert "9" in outcomes[9].message
+
+
+def test_update_levels_carries_on_past_a_ticket_the_broker_fails_on():
+    gw = FakeGateway()
+    gw.failing_tickets = {8}
+    outcomes = Trader(gw).update_levels([7, 8, 9], stop_loss="3650")
+
+    assert [t for t, _, _ in gw.modified] == [7, 9]
+    assert not outcomes[8].accepted
+    assert "worker timed out" in outcomes[8].message
+
+
+def test_open_trade_keeps_every_legs_outcome_when_one_leg_fails():
+    gw = FakeGateway()
+    gw.failing_order_numbers = {2}
+    result = Trader(gw).open_trade(signal(), Risk.of_percent(1))
+
+    assert [p.outcome.accepted for p in result.placed] == [True, False, True]
+    assert "outcome unknown" in result.placed[1].outcome.message
+    assert result.tickets == (1001, 1002)

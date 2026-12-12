@@ -11,9 +11,11 @@ import dataclasses
 from collections.abc import Mapping
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 
 from .models import Direction, OrderOutcome, OrderRequest, OrderType, Quote, SymbolSpec
+
+T = TypeVar("T")
 
 
 class SimulatedGateway:
@@ -43,13 +45,13 @@ class SimulatedGateway:
 
     def get_symbol_spec(self, symbol: str) -> SymbolSpec:
         if symbol not in self.specs:
-            self._record("get_symbol_spec", {"symbol": symbol}, error=f"no symbol settings for {symbol}")
+            self._record_error("get_symbol_spec", {"symbol": symbol}, f"no symbol settings for {symbol}")
             raise KeyError(f"no symbol settings for {symbol!r}: add it to the symbol settings")
         return self._record("get_symbol_spec", {"symbol": symbol}, self.specs[symbol])
 
     def get_quote(self, symbol: str) -> Quote:
         if symbol not in self.quotes:
-            self._record("get_quote", {"symbol": symbol}, error=f"no quote for {symbol}")
+            self._record_error("get_quote", {"symbol": symbol}, f"no quote for {symbol}")
             raise KeyError(f"no quote for {symbol!r}")
         return self._record("get_quote", {"symbol": symbol}, self.quotes[symbol])
 
@@ -100,9 +102,10 @@ class SimulatedGateway:
     def get_position_open_price(self, ticket: int) -> Decimal:
         position = self.positions.get(ticket)
         if position is None:
-            self._record("get_position_open_price", {"ticket": ticket}, error=f"no position {ticket}")
+            self._record_error("get_position_open_price", {"ticket": ticket}, f"no position {ticket}")
             raise KeyError(f"no position {ticket}")
-        return self._record("get_position_open_price", {"ticket": ticket}, position["price_open"])
+        price: Decimal = position["price_open"]
+        return self._record("get_position_open_price", {"ticket": ticket}, price)
 
     # Helpers for the UI
 
@@ -111,14 +114,12 @@ class SimulatedGateway:
         calls, self.calls = self.calls, []
         return calls
 
-    def _record(self, call: str, args: dict[str, Any], result: Any = None, *, error: str | None = None) -> Any:
-        entry: dict[str, Any] = {"call": call, "args": to_json(args)}
-        if error is None:
-            entry["returns"] = to_json(result)
-        else:
-            entry["error"] = error
-        self.calls.append(entry)
+    def _record(self, call: str, args: dict[str, Any], result: T) -> T:
+        self.calls.append({"call": call, "args": to_json(args), "returns": to_json(result)})
         return result
+
+    def _record_error(self, call: str, args: dict[str, Any], error: str) -> None:
+        self.calls.append({"call": call, "args": to_json(args), "error": error})
 
 
 def to_json(value: Any) -> Any:

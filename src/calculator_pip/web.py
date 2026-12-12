@@ -9,14 +9,16 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import threading
 import webbrowser
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from .errors import CalculatorError, StopLossRequiredError
-from .models import Quote, Risk, SymbolSpec
+from .models import Quote, Risk, SymbolSpec, TradePlan
 from .simulated import SimulatedGateway, to_json
 from .trader import Trader
 
@@ -44,6 +46,8 @@ class WebApp:
         self.signals_path = signals_path
         self.records: list[dict[str, Any]] = []
         self.gateway = SimulatedGateway()
+        self.lock = threading.Lock()
+        """Held for each request: the simulated broker and its call log are shared state."""
 
     # Signals
 
@@ -67,7 +71,7 @@ class WebApp:
         return {"path": str(self.signals_path), "total": len(self.records), "signals": signals}
 
     def _record(self, index: Any) -> dict[str, Any]:
-        if not isinstance(index, int) or not 0 <= index < len(self.records):
+        if not _is_int(index) or not 0 <= index < len(self.records):
             raise BadRequest("pick a signal first (load the file, then select one)")
         return self.records[index]
 
@@ -107,10 +111,7 @@ class WebApp:
         return {"outcomes": to_json(outcomes), **self._after()}
 
     def break_even(self, body: dict[str, Any]) -> dict[str, Any]:
-        try:
-            outcomes = Trader(self.gateway).move_to_break_even(_tickets(body))
-        except KeyError as exc:
-            return {"error": _message(exc), **self._after()}
+        outcomes = Trader(self.gateway).move_to_break_even(_tickets(body))
         return {"outcomes": to_json(outcomes), **self._after()}
 
     def plan_all(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -118,7 +119,8 @@ class WebApp:
             raise BadRequest("load the signals file first")
         risk = _risk(body)
         settings = _settings(body)
-        rows, counts = [], collections.Counter()
+        rows: list[dict[str, Any]] = []
+        counts: collections.Counter[str] = collections.Counter()
         for index, record in enumerate(self.records):
             if record.get("event_type") != "open_signal":
                 continue
@@ -126,8 +128,13 @@ class WebApp:
             entry = record.get("entry_price") or record.get("entry_range_start")
             gateway = SimulatedGateway(**settings)
             symbol = record.get("instrument")
+            if not entry:  # e.g. a market signal: there is no price to simulate the quote from
+                row.update(status="needs a price", reason="no entry to price the signal at; plan it on its own")
+                counts["needs a price"] += 1
+                rows.append(row)
+                continue
             try:
-                if symbol and entry:
+                if symbol:
                     price = _decimal(entry, "entry")
                     gateway.quotes[str(symbol)] = Quote(bid=price, ask=price)
                 plan = Trader(gateway).plan(record, risk)
@@ -144,7 +151,7 @@ class WebApp:
             except StopLossRequiredError:
                 row.update(status="needs Stop Loss")
                 counts["needs Stop Loss"] += 1
-            except (CalculatorError, KeyError, BadRequest) as exc:
+            except (CalculatorError, KeyError, ValueError, BadRequest) as exc:
                 row.update(status="refused", reason=_message(exc))
                 counts[f"refused: {type(exc).__name__}"] += 1
             rows.append(row)
@@ -203,9 +210,13 @@ def _risk(body: dict[str, Any]) -> Risk:
 
 def _tickets(body: dict[str, Any]) -> list[int]:
     tickets = body.get("tickets")
-    if not isinstance(tickets, list) or not tickets or not all(isinstance(t, int) for t in tickets):
+    if not isinstance(tickets, list) or not tickets or not all(_is_int(t) for t in tickets):
         raise BadRequest("tick at least one position")
     return tickets
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _decimal(value: Any, name: str) -> Decimal:
@@ -222,8 +233,8 @@ def _optional_decimal(value: Any, name: str) -> Decimal | None:
     return None if value is None or str(value).strip() == "" else _decimal(value, name)
 
 
-def _plan_json(plan: Any) -> dict[str, Any]:
-    data = to_json(plan)
+def _plan_json(plan: TradePlan) -> dict[str, Any]:
+    data: dict[str, Any] = to_json(plan)
     data["planned_loss"] = _money(plan.planned_loss)
     data["risk_money"] = _money(plan.risk_money)
     data["loss_per_lot"] = _money(plan.loss_per_lot)
@@ -263,7 +274,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
-        routes = {
+        routes: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "/api/signals": lambda b: self.app.load_signals(b.get("path")),
             "/api/plan": lambda b: self.app.plan(b, place=False),
             "/api/place": lambda b: self.app.plan(b, place=True),
@@ -278,14 +289,20 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
+            if length < 0:
+                raise BadRequest("invalid Content-Length")
             if length > _MAX_REQUEST_BYTES:
                 raise BadRequest("request too large")
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise BadRequest("expected a JSON object")
-            self._json(200, route(body))
+            with self.app.lock:
+                payload = route(body)
+            self._json(200, payload)
         except (BadRequest, json.JSONDecodeError, ValueError) as exc:
             self._json(400, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - a test UI must always answer, never drop the connection
+            self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
     def _json(self, status: int, payload: Any) -> None:
         self._send(status, json.dumps(payload, indent=2).encode("utf-8"), "application/json")
@@ -297,7 +314,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+    def log_message(self, format: str, *args: Any) -> None:
         pass
 
 
@@ -357,7 +374,8 @@ _PAGE = r"""<!doctype html>
 </head>
 <body>
 <h1>calculator_pip test UI</h1>
-<p class="note">Simulated broker: nothing reaches MT5. Orders fill at once (market at ask/bid, pending at their price). Every broker call is shown as JSON.</p>
+<p class="note">Simulated broker: nothing reaches MT5. Orders fill at once (market at ask/bid, pending at their price). Every broker call is shown as JSON.
+Netting is not simulated: the netting switch only affects sizing, and each order still opens its own position.</p>
 
 <section>
 <h2>1. Account and Risk</h2>
@@ -436,8 +454,13 @@ function esc(v) {
 }
 
 async function post(url, body) {
-  const res = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
-  const data = await res.json();
+  let data;
+  try {
+    const res = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+    data = await res.json();
+  } catch (e) {
+    return {error: "No answer from the server: " + e.message};
+  }
   if (data.calls) $("calls").textContent = JSON.stringify(data.calls, null, 2);
   if (data.positions) showPositions(data.positions);
   return data;

@@ -44,15 +44,19 @@ Refusals raise `NotAnOpenSignalError`, `InvalidSignalError`, `StopLossRequiredEr
 uv run python -m calculator_pip.web
 ```
 
-Opens `http://127.0.0.1:8000` (`--port` to change it, `--no-browser` to skip opening, `--signals-path` for another file; the default is `../parse_trading_message/parsed_results.json`). It runs against a simulated broker: nothing reaches MT5, nothing is saved, and every call the module makes to the broker is shown as JSON.
+Opens `http://127.0.0.1:8000` (`--port` to change it, `--no-browser` to skip opening, `--signals-path` for another file; the default is `../parse_trading_message/parsed_results.json`, relative to the folder you start it from, so start it from the repo root or pass the path). It runs against a simulated broker: nothing reaches MT5, nothing is saved, and every call the module makes to the broker is shown as JSON.
 
 1. Set the Balance, Risk, netting and per-Symbol settings (tick size, tick value per 1.00 lot, Volume limits).
 2. Pick a signal, adjust the bid/ask (prefilled with the signal's entry), then **Plan** (sends nothing) or **Place**.
-3. Placed orders fill at once (market at the ask/bid, pending at their price) and appear under Positions; tick some to update Stop Loss / Take Profit or move them to Break Even.
+3. Placed orders fill at once (market at the ask/bid, pending at their price) and appear under Positions (netting accounts are not simulated: each order opens its own position); tick some to update Stop Loss / Take Profit or move them to Break Even.
 4. **Plan all** sizes every `open_signal` in the file, each priced at its own entry.
 
 ## Develop
 
 ```sh
 uv run pytest
+uv run ruff check
+uv run mypy
 ```
+
+`.githooks/pre-commit` runs all three before each commit. Enable it once per clone with `git config core.hooksPath .githooks`.
